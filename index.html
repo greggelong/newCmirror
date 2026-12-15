@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Brightness Mirror with Zoom (Vanilla JS)</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html,
+    body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: rgb(250, 240, 230);
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+
+    .hud {
+      position: fixed;
+      top: 12px;
+      right: 12px;
+      z-index: 10;
+      display: flex;
+      gap: 8px;
+      opacity: 0.72;
+      transition: opacity 0.2s ease;
+    }
+
+    .hud:hover {
+      opacity: 1;
+    }
+
+    .hud button {
+      background: rgba(24, 34, 64, 0.84);
+      color: #faf0e6;
+      border: 1px solid rgba(250, 240, 230, 0.35);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .hud button:hover {
+      background: rgba(24, 34, 64, 0.96);
+    }
+
+    .status {
+      position: fixed;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      text-align: center;
+      padding: 24px;
+      color: #1c284b;
+      background: rgba(250, 240, 230, 0.92);
+      pointer-events: none;
+      z-index: 5;
+    }
+
+    .status.hidden {
+      display: none;
+    }
+  </style>
+</head>
+
+<body>
+  <div class="hud" id="hud">
+    <button id="zoomBtn" type="button" title="Trigger Zoom (Z)">Zoom (Z)</button>
+    <button id="resetBtn" type="button" title="Reset Zoom (R)">Reset (R)</button>
+    <button id="fsBtn" type="button" title="Toggle Fullscreen (F)">Fullscreen (F)</button>
+    <button id="snapBtn" type="button" title="Save Snapshot (S)">Save JPG (S)</button>
+  </div>
+
+  <div class="status" id="status">
+    <div>
+      <p><strong>Starting camera…</strong></p>
+      <p style="margin-top: 6px; font-size: 14px;">Allow webcam access to start the brightness mirror.</p>
+    </div>
+  </div>
+
+  <canvas id="mirrorCanvas"></canvas>
+
+  <script>
+    // Original high-resolution images are kept unresized and drawn at vScale x vScale
+    const IMAGE_SOURCES = [
+      "gs/p6.png", // 0
+      "gs/p6.png", // 1
+      "gs/p5.png", // 2
+      "gs/p3.png", // 3
+      "gs/p1.png", // 4
+      "gs/p0.png"  // 5
+    ];
+
+    const TARGET_FPS = 30;
+    const FRAME_INTERVAL_MS = 1000 / TARGET_FPS;
+    const ZOOM_DELAY = 5500;
+    const TARGET_SCALE = 8;
+
+    const canvas = document.getElementById("mirrorCanvas");
+    const ctx = canvas.getContext("2d");
+    const statusEl = document.getElementById("status");
+    const zoomBtn = document.getElementById("zoomBtn");
+    const resetBtn = document.getElementById("resetBtn");
+    const fsBtn = document.getElementById("fsBtn");
+    const snapBtn = document.getElementById("snapBtn");
+
+    const sampleCanvas = document.createElement("canvas");
+    const sampleCtx = sampleCanvas.getContext("2d", { willReadFrequently: true });
+    const video = document.createElement("video");
+    video.playsInline = true;
+    video.muted = true;
+
+    let viewWidth = window.innerWidth;
+    let viewHeight = window.innerHeight;
+    let vScale = 24;
+    let cols = 1;
+    let rows = 1;
+
+    // Original HTMLImageElement instances (not pre-resized)
+    let gs = [];
+
+    // Zoom state
+    let zoomActive = false;
+    let zoomScale = 1;
+    let zoomCenterX = 0;
+    let zoomCenterY = 0;
+    let zoomStartTime = 0;
+    let zoomPhase = 0; // 0: idle, 1: zoom in, 2: hold, 3: zoom out
+    let normalModeStart = performance.now();
+    let zoomTriggered = false;
+    let lastFrameTime = 0;
+
+    function constrain(val, min, max) {
+      return Math.max(min, Math.min(max, val));
+    }
+
+    function mapRange(value, inMin, inMax, outMin, outMax) {
+      return ((value - inMin) / (inMax - inMin)) * (outMax - outMin) + outMin;
+    }
+
+    function lerp(a, b, t) {
+      return a + (b - a) * t;
+    }
+
+    function loadOriginalImages() {
+      return Promise.all(
+        IMAGE_SOURCES.map((src) => new Promise((resolve) => {
+          const img = new Image();
+          img.onload = () => resolve(img);
+          img.onerror = () => resolve(null);
+          img.src = src;
+        }))
+      ).then((imgs) => {
+        gs = imgs;
+      });
+    }
+
+    function updateGridDimensions() {
+      viewWidth = window.innerWidth;
+      viewHeight = window.innerHeight;
+
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.floor(viewWidth * dpr);
+      canvas.height = Math.floor(viewHeight * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      vScale = viewWidth < viewHeight
+        ? Math.floor(viewWidth / 25)
+        : Math.floor(viewHeight / 25);
+      if (vScale < 4) vScale = 4;
+
+      cols = Math.max(1, Math.floor(viewWidth / vScale));
+      rows = Math.max(1, Math.floor(viewHeight / vScale));
+
+      sampleCanvas.width = cols;
+      sampleCanvas.height = rows;
+    }
+
+    function handleResize() {
+      updateGridDimensions();
+
+      if (zoomActive) {
+        zoomActive = false;
+        zoomTriggered = false;
+        zoomPhase = 0;
+        zoomScale = 1;
+        normalModeStart = performance.now();
+      }
+    }
+
+    function startZoom(w, h, now) {
+      if (w === 0 || h === 0) return;
+
+      // Central 25% area (37.5% to 62.5%)
+      const regionMin = 0.375;
+      const regionMax = 0.625;
+
+      let minX = Math.floor(w * regionMin);
+      let maxX = Math.floor(w * regionMax);
+      let minY = Math.floor(h * regionMin);
+      let maxY = Math.floor(h * regionMax);
+
+      if (minX >= maxX) {
+        minX = 0;
+        maxX = w - 1;
+      }
+      if (minY >= maxY) {
+        minY = 0;
+        maxY = h - 1;
+      }
+
+      const targetCol = minX + Math.floor(Math.random() * (maxX - minX + 1));
+      const targetRow = minY + Math.floor(Math.random() * (maxY - minY + 1));
+
+      zoomCenterX = (targetCol + 0.5) * vScale;
+      zoomCenterY = (targetRow + 0.5) * vScale;
+
+      zoomActive = true;
+      zoomPhase = 1;
+      zoomStartTime = now;
+      zoomTriggered = true;
+      zoomScale = 1;
+    }
+
+    function updateZoomAnimation(now) {
+      let t = 0;
+      let phaseDuration = 0;
+
+      switch (zoomPhase) {
+        case 1: // zoom in
+          phaseDuration = 1000;
+          t = Math.min(1, (now - zoomStartTime) / phaseDuration);
+          if (now - zoomStartTime >= phaseDuration) {
+            zoomPhase = 2;
+            zoomStartTime = now;
+            t = 1;
+          }
+          zoomScale = lerp(1, TARGET_SCALE, t);
+          break;
+
+        case 2: // hold
+          zoomScale = TARGET_SCALE;
+          if (now - zoomStartTime >= 2000) {
+            zoomPhase = 3;
+            zoomStartTime = now;
+          }
+          break;
+
+        case 3: // zoom out
+          phaseDuration = 1000;
+          t = Math.min(1, (now - zoomStartTime) / phaseDuration);
+          zoomScale = lerp(TARGET_SCALE, 1, t);
+          if (now - zoomStartTime >= phaseDuration) {
+            zoomActive = false;
+            zoomTriggered = false;
+            zoomPhase = 0;
+            normalModeStart = performance.now();
+            zoomScale = 1;
+          }
+          break;
+      }
+    }
+
+    function drawMosaic(pixels, w, h) {
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const idx = (w - x - 1 + y * w) * 4;
+          const r = pixels[idx];
+          const g = pixels[idx + 1];
+          const b = pixels[idx + 2];
+          const bright = Math.floor((r + g + b) / 3);
+
+          let gsidx = Math.floor(mapRange(bright, 0, 255, 0, gs.length - 0.001));
+          gsidx = constrain(gsidx, 0, gs.length - 1);
+
+          const img = gs[gsidx];
+          if (img && img.complete && img.naturalWidth > 0) {
+            // Draw original high-res image at tile size vScale x vScale
+            ctx.drawImage(img, x * vScale, y * vScale, vScale, vScale);
+          } else {
+            ctx.fillStyle = `rgb(${bright}, ${bright}, ${bright})`;
+            ctx.fillRect(x * vScale, y * vScale, vScale, vScale);
+          }
+        }
+      }
+    }
+
+    function renderFrame(now) {
+      ctx.save();
+      ctx.fillStyle = "rgb(250, 240, 230)";
+      ctx.fillRect(0, 0, viewWidth, viewHeight);
+
+      if (video.readyState < video.HAVE_CURRENT_DATA) {
+        ctx.restore();
+        return;
+      }
+
+      sampleCtx.drawImage(video, 0, 0, cols, rows);
+      const { data, width: w, height: h } = sampleCtx.getImageData(0, 0, cols, rows);
+
+      if (!zoomActive && !zoomTriggered && now - normalModeStart >= ZOOM_DELAY) {
+        startZoom(w, h, now);
+      }
+
+      if (zoomActive) {
+        updateZoomAnimation(now);
+      }
+
+      ctx.save();
+      if (zoomActive && zoomScale > 1.001) {
+        ctx.translate(viewWidth / 2, viewHeight / 2);
+        ctx.scale(zoomScale, zoomScale);
+        ctx.translate(-zoomCenterX, -zoomCenterY);
+      }
+      drawMosaic(data, w, h);
+      ctx.restore();
+
+      if (zoomActive && zoomPhase === 2) {
+        ctx.save();
+        ctx.globalCompositeOperation = "multiply";
+        ctx.fillStyle = "rgba(0, 0, 0, 0.235)"; // ~60 / 255 alpha
+        ctx.fillRect(0, 0, viewWidth, viewHeight);
+        ctx.restore();
+      }
+
+      ctx.restore();
+    }
+
+    function loop(now) {
+      if (now - lastFrameTime >= FRAME_INTERVAL_MS) {
+        lastFrameTime = now;
+        renderFrame(now);
+      }
+      requestAnimationFrame(loop);
+    }
+
+    function triggerManualZoom() {
+      if (!zoomActive && !zoomTriggered && video.readyState >= video.HAVE_CURRENT_DATA) {
+        startZoom(cols, rows, performance.now());
+      }
+    }
+
+    function resetZoom() {
+      if (zoomActive) {
+        zoomActive = false;
+        zoomTriggered = false;
+        zoomPhase = 0;
+      }
+      normalModeStart = performance.now();
+      zoomTriggered = false;
+      zoomScale = 1;
+    }
+
+    function saveSnapshot() {
+      const link = document.createElement("a");
+      link.download = "brightness_mirror.jpg";
+      link.href = canvas.toDataURL("image/jpeg", 0.92);
+      link.click();
+    }
+
+    function toggleFullscreen() {
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen?.().catch(() => { });
+      } else {
+        document.exitFullscreen?.().catch(() => { });
+      }
+    }
+
+    async function initCamera() {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user" },
+          audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+        normalModeStart = performance.now();
+        statusEl.classList.add("hidden");
+      } catch (err) {
+        statusEl.innerHTML = `
+          <div>
+            <p><strong>Camera unavailable</strong></p>
+            <p style="margin-top: 6px; font-size: 14px;">${err.message || "Permission denied or no webcam found."}</p>
+          </div>
+        `;
+      }
+    }
+
+    zoomBtn.addEventListener("click", triggerManualZoom);
+    resetBtn.addEventListener("click", resetZoom);
+    fsBtn.addEventListener("click", toggleFullscreen);
+    snapBtn.addEventListener("click", saveSnapshot);
+
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "s" || e.key === "S") {
+        saveSnapshot();
+      } else if (e.key === "z" || e.key === "Z") {
+        triggerManualZoom();
+      } else if (e.key === "r" || e.key === "R") {
+        resetZoom();
+      } else if (e.key === "f" || e.key === "F") {
+        toggleFullscreen();
+      }
+    });
+
+    window.addEventListener("resize", handleResize);
+    document.addEventListener("fullscreenchange", handleResize);
+
+    updateGridDimensions();
+    loadOriginalImages().then(() => {
+      initCamera();
+      requestAnimationFrame(loop);
+    });
+  </script>
+</body>
+
+</html>
